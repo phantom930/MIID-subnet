@@ -169,6 +169,13 @@ def _drop_new_hooks(root: Any) -> Iterator[None]:
     call: three more hooks per generate, so a miner process that had cloned
     for a few hours ran dozens of stale analyzers on every decoding step.
     The current call's own hooks are left in place while it runs.
+
+    Only Chatterbox's own hooks are removed. transformers >= 5.2x records
+    ``output_hidden_states`` through forward hooks it installs once, lazily,
+    on the first forward (``_output_capturing_hooks_installed``); dropping
+    those left every later generate without hidden states, and every clip
+    after a process's first failed with "IndexError: tuple index out of
+    range" in T3HuggingfaceBackend (2026-12-18, transformers 5.27).
     """
     before = {id(m): set(m._forward_hooks) for m in root.modules()}
     try:
@@ -177,7 +184,10 @@ def _drop_new_hooks(root: Any) -> Iterator[None]:
         for module in root.modules():
             known = before.get(id(module), set())
             for key in [k for k in module._forward_hooks if k not in known]:
-                del module._forward_hooks[key]
+                hook = module._forward_hooks[key]
+                owner = getattr(hook, "__module__", "") or ""
+                if owner.startswith("chatterbox"):
+                    del module._forward_hooks[key]
 
 
 def voice_available() -> bool:
