@@ -222,8 +222,12 @@ UPLOAD_SECONDS_PER_SLOT = 4.0
 # of the voice work that needs the GPU: one take with its word check was
 # 7.4–9.2 s on 2026-11-25. Retakes run only in the time left over.
 VOICE_GPU_SECONDS_PER_CLIP = 9.0
-# Held back from image generation per clip: its first take and a retake.
-VOICE_RESERVE_SECONDS_PER_CLIP = 12.0
+# Held back from image generation per clip. 12 s fits about one take on an
+# RTX 5060 Ti (~12 s a take with its word check), so a clip with a misheard
+# word never got a retake while the images used the rest of the budget
+# (2026-12-18). MIID_VOICE_RESERVE_SECONDS raises it: 30 leaves room for 2–3
+# takes per clip at ~90 s less image time per five-clip request.
+VOICE_RESERVE_SECONDS_PER_CLIP = float(os.environ.get("MIID_VOICE_RESERVE_SECONDS", "12.0"))
 # What the voice upload needs after the last take: encrypt, then the clips'
 # S3 PUTs in parallel (one PUT took 2–8 s on 2026-11-25).
 VOICE_UPLOAD_SECONDS = 10.0
