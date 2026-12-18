@@ -8,6 +8,8 @@ Measured by matching archived requests to their feed grades, 2026-11-13..17:
 - Yuma graded 9 of 10 responses sent back within 640 s, and 2 of 87 slower ones.
 - Rizzo graded most responses up to ~850 s, and 3 of 19 after 880 s.
 - Yanez and RoundTable21 graded at the same rate up to 1200 s.
+- Crucible (whitelisted 2026-12-16) is not measured yet: 800 s, Rizzo's
+  budget, until archived requests show how long it really waits.
 
 MIID_VALIDATOR_BUDGETS lists "<validator>:<seconds>" pairs, comma-separated.
 <validator> is a name from the miner's whitelist (Miner.WHITELISTED_VALIDATORS)
@@ -18,7 +20,7 @@ reserve and margin come out of them.
 import os
 from typing import Dict, Mapping, Optional
 
-DEFAULT_BUDGETS = "Yuma:600,Rizzo:800"
+DEFAULT_BUDGETS = "Yuma:600,Rizzo:800,Crucible:800"
 
 
 def parse_budgets(spec: str) -> Dict[str, float]:
