@@ -218,6 +218,15 @@ GRADE_FIX_RETRY_VALUE = 0.55
 # identity-rescue odds: under 0.55 those odds ranked it below re-rolling a
 # background that graded 2.
 CRITICAL_RETRY_VALUE = 0.65
+# Live A/B (2026-12-21): does the face blend cost pose+expression its
+# detector breaks? On 2026-12-20/21 graded pose+expression takes broke the
+# detector 7/14 without a blend and 6/26 with one — too few to act on. With
+# MIID_AB_BLEND_SLOTS set, each request picks an arm at random: "blend" (as
+# before) or "no_blend" (those slots skip face_blend). The arm is archived
+# with the request (generation.ab_arm). Empty switches the test off.
+AB_BLEND_SLOTS = frozenset(
+    s.strip() for s in os.environ.get("MIID_AB_BLEND_SLOTS", "").split(",") if s.strip()
+)
 # Seconds a slot type's grade calls move up the shared queue (it is ordered
 # by request deadline, lower first). background_out scored 0 on 41% of
 # graded attempts on 2026-11-26/27, every other slot under 5%, so its
@@ -1037,6 +1046,9 @@ def generate_variations(
 
     slots = [_Slot(i, req) for i, req in enumerate(variation_requests)]
     first_attempt = [True]
+    ab_arm = random.choice(("blend", "no_blend")) if AB_BLEND_SLOTS else None
+    if ab_arm:
+        bt.logging.info(f"Face-blend A/B: arm {ab_arm} for {', '.join(sorted(AB_BLEND_SLOTS))}")
 
     # The seed's face, cropped and scaled up, as a second reference image on
     # the slots that take one (generate_variations.seed_closeup): every
@@ -1118,7 +1130,9 @@ def generate_variations(
             # face blended back in (face_blend): identity rises, the edit stays,
             # and the take is re-measured so the ranking sees the final image.
             result["blend"] = None
-            if face_blend.wanted(slot.background, result):
+            if face_blend.wanted(slot.background, result) and not (
+                ab_arm == "no_blend" and result.get("variation_type") in AB_BLEND_SLOTS
+            ):
                 try:
                     result["blend"] = face_blend.apply(
                         base_image, base_embedding, base_geometry, result,
@@ -1737,6 +1751,7 @@ def generate_variations(
             "pose_yaw": best.get("pose_yaw"),
             "edit": best.get("edit"),
             "blend": best.get("blend"),
+            "ab_arm": ab_arm,
             "screen": screen,
             "content_identity": best.get("content_identity"),
             "grade": best.get("grade"),

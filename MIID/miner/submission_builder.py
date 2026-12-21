@@ -245,6 +245,7 @@ def generate_image_variations(
             meta["model_key"] = model_key
             meta["model_id"] = model_id
             meta["generated"] = len(variations)
+            meta["ab_arm"] = variations[0].get("ab_arm") if variations else None
             # Archived so a slow round can be attributed: generation dominates
             # the response, and the rest (encrypt + upload) is the remainder
             # against the record's duration_seconds.
