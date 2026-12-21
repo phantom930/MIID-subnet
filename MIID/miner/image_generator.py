@@ -95,6 +95,21 @@ GATE_RETRIES = int(os.environ.get("MIID_GATE_RETRIES", "2"))
 # re-roll scatters by ~0.05 and will not close a gap that size.
 GATE_FAR_MARGIN = 0.12
 
+# The face grader's identity cut: its "Identity 1/0" point is our own AdaFace
+# similarity (it matched ours to three decimals on all 283 graded takes of
+# 2026-12-20/21) against 0.6. A take under it is a known lost point, graded
+# or not: takes at 0.55–0.60 averaged 1.17 against 2.4 above 0.6.
+GRADER_IDENTITY_MIN = float(os.environ.get("MIID_GRADER_IDENTITY_MIN", "0.6"))
+# A request whose retries are cut short by another request's turn used to
+# stop for good and ship what it had: on 2026-12-20/21, 27 ungraded takes
+# went out under GRADER_IDENTITY_MIN and 7 takes graded 0 — most after one
+# attempt, in requests that ended 250–400 s into a 1200 s window. A request
+# holding such a take (_Slot.critical) now hands the GPU over and queues to
+# come back for the retry, as long as its own deadline leaves at least
+# COME_BACK_MIN_SECONDS beyond one attempt. MIID_COME_BACK=0 turns it off.
+COME_BACK = os.environ.get("MIID_COME_BACK", "1").strip().lower() not in ("0", "false", "no")
+COME_BACK_MIN_SECONDS = float(os.environ.get("MIID_COME_BACK_MIN_SECONDS", "30"))
+
 # Extra attempts per variation after the first pass: identity rescues (the
 # edit held back) and edit retries (a hint naming the measured miss). They
 # run at a lower GPU priority than any queued first pass, so they only use
@@ -167,8 +182,19 @@ PL_WAIT_SECONDS = float(os.environ.get("MIID_PL_WAIT_SECONDS", "240"))
 # at the floor gets BREAK_POLISH_ATTEMPTS re-rolls to look for a break.
 GRADE_FLOOR = float(os.environ.get("MIID_GRADE_FLOOR", "3"))
 # Grade calls per slot per request (one per rate window, shared by the process).
-GRADES_PER_SLOT = int(os.environ.get("MIID_GRADES_PER_SLOT", "3"))
-BREAK_POLISH_ATTEMPTS = int(os.environ.get("MIID_BREAK_POLISH_ATTEMPTS", "1"))
+GRADES_PER_SLOT = int(os.environ.get("MIID_GRADES_PER_SLOT", "5"))
+BREAK_POLISH_ATTEMPTS = int(os.environ.get("MIID_BREAK_POLISH_ATTEMPTS", "3"))
+# Background slots get a budget of their own (2026-12-21). On 2026-12-20/21
+# they took 54% of all grade calls (347 of 647) and broke the detector twice;
+# every other graded take scored 2 with lighting_edit "also detected", so a
+# re-roll chasing a 3 never got one. The combos broke on 5–16% of graded
+# takes (pose+expression highest), so the rate window is worth more there.
+# One background grade still catches the 0 / -1 a re-roll fixes (scene read
+# as the wrong environment, face too small); the floor of 2 stops a plain 2
+# from triggering a re-roll, and no break polish is spent on them.
+GRADES_PER_BACKGROUND = int(os.environ.get("MIID_GRADES_PER_BACKGROUND", "1"))
+GRADE_FLOOR_BACKGROUND = float(os.environ.get("MIID_GRADE_FLOOR_BACKGROUND", "2"))
+BREAK_POLISH_BACKGROUND = int(os.environ.get("MIID_BREAK_POLISH_BACKGROUND", "0"))
 # Longest a request whose slots are all settled waits on face grades, while
 # no other request is queued for the GPU.
 GRADE_WAIT_SECONDS = float(os.environ.get("MIID_GRADE_WAIT_SECONDS", "300"))
@@ -187,16 +213,30 @@ GRADE_RETRY_VALUE = 0.45
 # environment, or the face too small). That take scored 0 or -1, where a
 # fixed one is usually a 2, so the re-roll is worth more than chasing a 3.
 GRADE_FIX_RETRY_VALUE = 0.55
+# ... and of a slot whose best take is a known lost point (_Slot.critical:
+# identity under the grader's 0.6 cut, or graded 0 or less), whatever its
+# identity-rescue odds: under 0.55 those odds ranked it below re-rolling a
+# background that graded 2.
+CRITICAL_RETRY_VALUE = 0.65
 # Seconds a slot type's grade calls move up the shared queue (it is ordered
 # by request deadline, lower first). background_out scored 0 on 41% of
 # graded attempts on 2026-11-26/27, every other slot under 5%, so its
 # verdict comes first and leaves time for the re-roll that fixes it.
 GRADE_QUEUE_LEAD: Dict[str, float] = {
     "background_out": float(os.environ.get("MIID_GRADE_BG_OUT_LEAD", "120")),
+    # Ordered by break rate per graded take on 2026-12-20/21 (16%, 8%, 5%).
+    "pose_edit+expression_edit": float(os.environ.get("MIID_GRADE_PE_LEAD", "90")),
+    "lighting_edit+expression_edit": float(os.environ.get("MIID_GRADE_LE_LEAD", "60")),
+    "lighting_edit+pose_edit": float(os.environ.get("MIID_GRADE_LP_LEAD", "30")),
 }
 # Polish priority of a slot that holds at the floor: ahead of any identity
 # headroom (at most ~0.3), since a break is worth +0.10 reputation to a 3's +0.03.
 BREAK_POLISH_PRIORITY = 0.5
+# First-pass order of the face slots when the deadline cannot fit them all.
+FIRST_PASS_SHORT_ORDER: Tuple[str, ...] = (
+    "pose_edit+expression_edit", "lighting_edit+expression_edit",
+    "lighting_edit+pose_edit", "background_out", "background_in",
+)
 
 
 def _grade_rank(grade: Optional[Dict[str, Any]]) -> float:
@@ -536,9 +576,34 @@ class _Slot:
         return (self.best or {}).get("grade")
 
     @property
+    def grade_cap(self) -> int:
+        return GRADES_PER_BACKGROUND if self.background else GRADES_PER_SLOT
+
+    @property
+    def grade_floor(self) -> float:
+        return GRADE_FLOOR_BACKGROUND if self.background else GRADE_FLOOR
+
+    @property
+    def break_polish_cap(self) -> int:
+        return BREAK_POLISH_BACKGROUND if self.background else BREAK_POLISH_ATTEMPTS
+
+    @property
     def grade_low(self) -> bool:
         grade = self.grade
-        return grade is not None and grade["score"] < GRADE_FLOOR
+        return grade is not None and grade["score"] < self.grade_floor
+
+    @property
+    def critical(self) -> bool:
+        """Is the best take a known lost point — identity under the grader's
+        cut, no face found, or a grade of 0 or less? Worth coming back for
+        after handing the GPU to another request."""
+        if self.best is None or self.screen_replay:
+            return False
+        similarity = self.best.get("identity_similarity")
+        if similarity is None or similarity < GRADER_IDENTITY_MIN:
+            return True
+        grade = self.grade
+        return grade is not None and grade["score"] <= 0
 
     @property
     def satisfied(self) -> bool:
@@ -623,8 +688,8 @@ class _Slot:
             # an identity-only re-roll could not displace a graded take
             # without a grade of its own, so there is none.
             if (
-                not grade["breaks"] and self.break_polished < BREAK_POLISH_ATTEMPTS
-                and self.grades_asked < GRADES_PER_SLOT and self.challenger() is None
+                not grade["breaks"] and self.break_polished < self.break_polish_cap
+                and self.grades_asked < self.grade_cap and self.challenger() is None
             ):
                 return BREAK_POLISH_PRIORITY
             return None
@@ -752,7 +817,8 @@ class _Slot:
             return BACKGROUND_RETRY_ODDS * BACKGROUND_RETRY_WEIGHT
         if self.grade_low and self.identity_ok:
             # The owner's grader scored the best take under the floor.
-            return GRADE_FIX_RETRY_VALUE if grade_check.hints(self.grade) else GRADE_RETRY_VALUE
+            value = GRADE_FIX_RETRY_VALUE if grade_check.hints(self.grade) else GRADE_RETRY_VALUE
+            return max(value, CRITICAL_RETRY_VALUE) if self.critical else value
         if self.identity_ok and (
             self.bg_miss is not None
             or any(component == "accessory" for component, _ in self.edit_misses)
@@ -769,6 +835,9 @@ class _Slot:
             )
         if self.screen_replay:
             value *= SCREEN_REPLAY_RETRY_WEIGHT
+        if self.critical:
+            # A known lost point goes ahead of any chase for a better grade.
+            value = max(value, CRITICAL_RETRY_VALUE)
         return value
 
     def next_settings(self) -> Tuple[float, Dict[str, str]]:
@@ -1221,7 +1290,7 @@ def generate_variations(
                         f"{slot.best['variation_type']}: attempt {slot.best['winning_attempt']} "
                         f"now ranks first ({grade_check.describe_grade(slot.best.get('grade'))})"
                     )
-            if in_flight or grading_closed.is_set() or slot.grades_asked >= GRADES_PER_SLOT:
+            if in_flight or grading_closed.is_set() or slot.grades_asked >= slot.grade_cap:
                 continue
             take = slot.challenger()
             if take is None or time.time() > grade_end:
@@ -1325,8 +1394,25 @@ def generate_variations(
     skipped = []
     failed: List[_Slot] = []
     # The screen replay first: its /is_live checks (a minute apart) then run
-    # while the other slots generate.
-    for slot in sorted(slots, key=lambda s: (not s.screen_replay, s.index)):
+    # while the other slots generate. When the deadline cannot fit every slot
+    # (a request that queued behind other validators), the face slots go
+    # first instead — live KAV samples only those, a missing one scores 0 —
+    # the combos ahead of the backgrounds, by how often they break the
+    # detector (FIRST_PASS_SHORT_ORDER), and the screen replay last.
+    short = deadline is not None and time.time() + len(slots) * cycle_estimate() > deadline
+    if short:
+        def first_pass_key(s: _Slot) -> Tuple:
+            kind = canonical_variation_type(s.req) or _req_type(s.req) or ""
+            rank = FIRST_PASS_SHORT_ORDER.index(kind) if kind in FIRST_PASS_SHORT_ORDER else len(FIRST_PASS_SHORT_ORDER)
+            return (s.screen_replay, rank, s.index)
+        order = sorted(slots, key=first_pass_key)
+        bt.logging.warning(
+            f"Deadline: time for ~{max(0.0, deadline - time.time()) / cycle_estimate():.0f} of "
+            f"{len(slots)} first attempts; face slots first, screen replay last."
+        )
+    else:
+        order = sorted(slots, key=lambda s: (not s.screen_replay, s.index))
+    for slot in order:
         if deadline is not None and time.time() + cycle_estimate() > deadline:
             skipped.append(slot)
             continue
@@ -1429,6 +1515,30 @@ def generate_variations(
             break
         cutoff, stop_reason = next_cutoff()
         if time.time() + cycle_estimate() > cutoff:
+            critical = [s for _, s in candidates if s.critical]
+            own_cutoff = min([budget_end] + ([deadline] if deadline is not None else []))
+            if (
+                COME_BACK and critical and yield_fn is not None
+                and stop_reason == "a queued request's turn"
+                and time.time() + COME_BACK_MIN_SECONDS + cycle_estimate() <= own_cutoff
+            ):
+                bt.logging.warning(
+                    f"{len(critical)} slot(s) hold a known lost point ("
+                    + ", ".join(f"{s.best['variation_type']}: {s.reason(target)}" for s in critical)
+                    + ") — handing the GPU to the queued request and coming back "
+                    f"for a retry (up to {max(0.0, own_cutoff - time.time()):.0f}s left)."
+                )
+                waited = yield_fn(own_cutoff - cycle_estimate(), 1)
+                if waited is None:
+                    gpu_lost = True
+                    stop_reason = "the deadline, reached while queued for the GPU"
+                    bt.logging.warning(
+                        "The GPU did not come back in time — keeping the best attempts."
+                    )
+                    break
+                if waited > 0:
+                    bt.logging.info(f"Back on the GPU after {waited:.0f}s for the retry.")
+                    continue
             for _, slot in candidates:
                 bt.logging.warning(
                     f"{slot.best['variation_type']}: {slot.reason(target)}, but a "

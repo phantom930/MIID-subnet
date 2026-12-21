@@ -25,7 +25,7 @@ from pathlib import Path
 from PIL import Image
 
 from MIID.miner import image_generator
-from MIID.miner.generate_variations import subject_gender_from_filename
+from MIID.miner.generate_variations import subject_gender
 
 
 def replay(record_dir: Path, out_root: Path, deadline_seconds=None, only_background=False) -> dict:
@@ -48,7 +48,7 @@ def replay(record_dir: Path, out_root: Path, deadline_seconds=None, only_backgro
     variations = image_generator.generate_variations(
         base,
         request["variation_requests"],
-        subject_gender=subject_gender_from_filename(request.get("image_filename")),
+        subject_gender=subject_gender(request.get("image_filename"), base),
         deadline=started + deadline_seconds if deadline_seconds else None,
     )
     seconds = time.time() - started

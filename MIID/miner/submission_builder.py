@@ -23,7 +23,7 @@ from MIID.miner.image_generator import (
     generate_variations,
     validate_face_variation,
 )
-from MIID.miner.generate_variations import subject_gender_from_filename
+from MIID.miner.generate_variations import subject_gender
 from MIID.miner.drand_encrypt import encrypt_image_for_drand, is_timelock_available
 from MIID.miner.s3_upload import upload_to_s3
 from MIID.utils.submission_integrity import verify_commitment, verify_plaintext
@@ -229,7 +229,7 @@ def generate_image_variations(
             base_image,
             image_request.variation_requests,
             identity_target=min_similarity,
-            subject_gender=subject_gender_from_filename(image_request.image_filename),
+            subject_gender=subject_gender(image_request.image_filename, base_image),
             deadline=deadline,
             retry_cutoff_fn=retry_cutoff_fn,
             yield_fn=yield_fn,

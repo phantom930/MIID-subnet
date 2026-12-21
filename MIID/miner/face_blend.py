@@ -106,9 +106,15 @@ BLEND_MODES: Dict[str, Tuple[str, str]] = {
     "pose_edit+expression_edit": ("mesh", "local"),
     "pose_edit": ("mesh", "local"),
 }
+# Not the background slots by default (2026-12-18): a pasted studio-lit seed
+# face looks wrong in a new scene (flat light, seams, halo), the live grader
+# gave blended and unblended backgrounds the same marks, and with the seed
+# close-up in the prompt the unblended takes kept identity >= 0.64. On the
+# 7-request replay the benchmark's expected KAV went 0.81 -> 0.89.
+DEFAULT_SLOTS = tuple(s for s in BLEND_MODES if not s.startswith("background_"))
 SLOTS = frozenset(
     s.strip() for s in os.environ.get(
-        "MIID_FACE_BLEND_SLOTS", ",".join(BLEND_MODES)
+        "MIID_FACE_BLEND_SLOTS", ",".join(DEFAULT_SLOTS)
     ).split(",") if s.strip()
 )
 # Blend strengths tried in order; the first one at GOAL wins. Identity gain

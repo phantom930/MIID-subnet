@@ -239,13 +239,15 @@ IDENTITY_CLAUSE = (
 # image_generator builds it once per request and passes it to every attempt
 # (first pass, retries, polish) of the slots listed below.
 # MIID_SEED_CLOSEUP is the close-up's side in pixels (0 switches it off);
-# MIID_SEED_CLOSEUP_SLOTS lists the slot types that get it.
+# MIID_SEED_CLOSEUP_SLOTS lists the slot types that get it. The background
+# slots were added on 2026-12-18: on a 7-request replay they lifted raw
+# identity enough to ship them unblended (mean 0.77, all >= 0.64).
 SEED_CLOSEUP_SIZE = int(os.environ.get("MIID_SEED_CLOSEUP", "1024"))
 SEED_CLOSEUP_SLOTS = frozenset(
     s.strip() for s in os.environ.get(
         "MIID_SEED_CLOSEUP_SLOTS",
         "lighting_edit+expression_edit,lighting_edit+pose_edit,pose_edit+expression_edit,"
-        "lighting_edit,pose_edit,expression_edit",
+        "lighting_edit,pose_edit,expression_edit,background_in,background_out",
     ).split(",") if s.strip()
 )
 # The square cut around the face: SEED_CLOSEUP_SCALE times the face box's
@@ -344,6 +346,40 @@ def subject_gender_from_filename(name: Optional[str]) -> Optional[str]:
         return None
     match = re.search(r"_([mf])(?:_[a-z]+)?\.[a-z0-9]+$", name.lower())
     return match.group(1) if match else None
+
+
+# Since 2026-12 validators send bare base filenames ("195137eabd31.png"), so
+# the filename no longer names the gender and the religious covering fell
+# back to the generic "matching the subject's gender" text: FLUX then drew a
+# taqiyah on women (2 of 12 background slots on 2026-12-18, -3 each on the
+# score sheet). CLIP zero-shot on the seed fills the gap, with the same
+# prompts the benchmark uses; below GENDER_MIN_CONFIDENCE it stays unknown.
+GENDER_PROMPTS = {
+    "m": "a portrait photo of a man",
+    "f": "a portrait photo of a woman",
+}
+GENDER_MIN_CONFIDENCE = float(os.environ.get("MIID_GENDER_MIN_CONFIDENCE", "0.8"))
+
+
+def subject_gender(name: Optional[str], image: Optional[Image.Image] = None) -> Optional[str]:
+    """"m" / "f" from the filename, else from CLIP on the seed image, else None."""
+    gender = subject_gender_from_filename(name)
+    if gender is not None or image is None:
+        return gender
+    try:
+        from MIID.miner import background_check
+        probs = background_check.zero_shot(image, GENDER_PROMPTS)
+    except Exception as e:  # CLIP is optional; never fail a request over it
+        logger.debug(f"Gender check unavailable: {e}")
+        return None
+    if not probs:
+        return None
+    best = max(probs, key=probs.get)
+    if probs[best] < GENDER_MIN_CONFIDENCE:
+        logger.info(f"Seed gender unclear ({probs}); religious covering left generic")
+        return None
+    logger.info(f"Seed gender from CLIP: {best} ({probs[best]:.2f})")
+    return best
 
 
 # Concrete renderings of the validator's other accessories, keyed by a phrase
@@ -561,6 +597,23 @@ EDIT_PHRASES: Dict[Tuple[str, str], str] = {
 CLOTHING_CLAUSE = (
     "The subject wears {garment} in place of the plain top in the reference "
     "photo — plain fabric with no text or logos."
+)
+
+# A background slot is graded "Only that variation" — and its grade comment
+# listed lighting_edit as also detected on 74 of 76 graded background takes
+# (pose_edit on 49) through 2026-12-19, so not one earned that point: the
+# scene's light ("warm late-afternoon sun", "tungsten", "accent lighting")
+# was being painted onto the face. The face keeps the seed's light, expression
+# and head position; the scene's light stays on the scene.
+# MIID_BACKGROUND_FACE_LOCK=0 drops the clause.
+BACKGROUND_FACE_LOCK = os.environ.get("MIID_BACKGROUND_FACE_LOCK", "1").strip().lower() not in ("0", "false", "no")
+BACKGROUND_FACE_CLAUSE = (
+    "Only the background and the clothing change. The face is lit exactly "
+    "as in the reference photo: the same soft, even, frontal studio light "
+    "with neutral white balance — the scene's light stays on the scene "
+    "behind and adds no shadows, highlights, rim light or colour cast to the "
+    "face. The same neutral expression with the mouth closed, and the same "
+    "head position: straight on, level, eyes looking into the camera."
 )
 
 # Appended on a retry after image_generator measured the head turn outside
@@ -1248,6 +1301,8 @@ def _edit_clause(
             scene, climate = variety.background(_BACKGROUND_ENVIRONMENTS[comp_type], level)
             phrase = phrase.replace("{scene}", scene)
             phrase = f"{phrase} {CLOTHING_CLAUSE.format(garment=variety.clothing(climate))}"
+            if BACKGROUND_FACE_LOCK:
+                phrase = f"{phrase} {BACKGROUND_FACE_CLAUSE}"
         phrases.append(phrase)
 
     return " ".join(phrases) if phrases else None

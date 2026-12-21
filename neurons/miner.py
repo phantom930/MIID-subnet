@@ -557,6 +557,45 @@ class Miner(BaseMinerNeuron):
         )
         return slots * UPLOAD_SECONDS_PER_SLOT + voice + DEADLINE_MARGIN_SECONDS
 
+    def _squeeze_voice_reserve(
+        self, synapse: IdentitySynapse, deadline: float, reserve: float,
+    ) -> float:
+        """Shrink the voice part of ``reserve`` when the full reserve would
+        leave the images no first pass.
+
+        A request that waited out other validators' work used to reach the GPU
+        with ~100–160 s left, all of it held back for voice (5 clips x
+        MIID_VOICE_RESERVE_SECONDS) and the upload: no image was generated and
+        the round went out with voice only — 5 of 130 requests on 2026-12-20/21,
+        each a face score of 0 if live KAV sampled it. Voice degrades by itself
+        (fewer takes per clip, see clone_voice_request); a face slot without
+        its one attempt is simply missing. So under that pressure voice keeps
+        only its minimum (one take per clip) and the images get the rest.
+        """
+        if synapse.image_request is None or synapse.voice_request is None:
+            return reserve
+        slots = len(getattr(synapse.image_request, "variation_requests", None) or [])
+        if not slots:
+            return reserve
+        left = deadline - time.time()
+        first_pass = slots * cycle_estimate()
+        if left - reserve >= first_pass:
+            return reserve
+        clips = self._voice_clip_count(synapse)
+        minimum = (
+            slots * UPLOAD_SECONDS_PER_SLOT
+            + clips * VOICE_GPU_SECONDS_PER_CLIP + VOICE_UPLOAD_SECONDS
+            + DEADLINE_MARGIN_SECONDS
+        )
+        squeezed = max(minimum, min(reserve, left - first_pass))
+        if squeezed < reserve:
+            bt.logging.warning(
+                f"Only {left:.0f}s left: voice reserve cut from {reserve:.0f}s to "
+                f"{squeezed:.0f}s so the images get {left - squeezed:.0f}s "
+                f"(a first pass needs ~{first_pass:.0f}s)."
+            )
+        return squeezed
+
     @staticmethod
     def _voice_clip_count(synapse: IdentitySynapse) -> int:
         """Voice clips this request asks for (one per variation, or one plain clip)."""
@@ -624,6 +663,7 @@ class Miner(BaseMinerNeuron):
             record["timing"] = timing
 
         reserve = self._post_generation_reserve(synapse)
+        reserve = self._squeeze_voice_reserve(synapse, deadline, reserve)
         image_deadline = deadline - reserve
 
         def retry_cutoff() -> Optional[float]:
@@ -640,6 +680,13 @@ class Miner(BaseMinerNeuron):
             # up when it could not restart by latest_restart.
             if turn is None or not SCHEDULER.waiting_ahead(phase, deadline):
                 return 0.0
+            # The first pass is done: while queued, this request needs only
+            # one more attempt and its voice clips, not a whole first pass —
+            # the workload others' queue_cutoff reserves for it.
+            turn.workload = (
+                cycle_estimate()
+                + self._voice_clip_count(synapse) * VOICE_GPU_SECONDS_PER_CLIP
+            )
             bt.logging.info(
                 "More urgent work is queued for the GPU — handing it over before "
                 f"{'an identity rescue' if phase == 1 else 'a retry or polish'}."
