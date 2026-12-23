@@ -109,6 +109,11 @@ GRADER_IDENTITY_MIN = float(os.environ.get("MIID_GRADER_IDENTITY_MIN", "0.6"))
 # COME_BACK_MIN_SECONDS beyond one attempt. MIID_COME_BACK=0 turns it off.
 COME_BACK = os.environ.get("MIID_COME_BACK", "1").strip().lower() not in ("0", "false", "no")
 COME_BACK_MIN_SECONDS = float(os.environ.get("MIID_COME_BACK_MIN_SECONDS", "30"))
+# Since 2026-12-22 a request also comes back for a take under this identity:
+# 36 of the 104 face takes in requests cut off by a queued one had shipped at
+# 0.6-0.7. Such a take is not "critical", so one under GRADER_IDENTITY_MIN is
+# still retried first. Set it to 0.6 to come back for critical takes only.
+COME_BACK_IDENTITY = float(os.environ.get("MIID_COME_BACK_IDENTITY", str(IDENTITY_TARGET)))
 
 # Extra attempts per variation after the first pass: identity rescues (the
 # edit held back) and edit retries (a hint naming the measured miss). They
@@ -218,6 +223,14 @@ GRADE_FIX_RETRY_VALUE = 0.55
 # identity-rescue odds: under 0.55 those odds ranked it below re-rolling a
 # background that graded 2.
 CRITICAL_RETRY_VALUE = 0.65
+# ... and of a critical slot whose take is worse still, so it does not wait
+# behind one at 0.57. With every critical slot tied, slot order decided: in
+# three requests on 2026-12-22 the time went to earlier slots while takes at
+# 0.28-0.37 shipped after one attempt. Under SEVERE_IDENTITY the grader gives
+# no variation points (score 0); under 0.1, or with no face read, it gives -3.
+SEVERE_IDENTITY = 0.4
+SEVERE_RETRY_VALUE = 0.80
+NEGATIVE_RETRY_VALUE = 0.95
 # Live A/B (2026-12-21): does the face blend cost pose+expression its
 # detector breaks? On 2026-12-20/21 graded pose+expression takes broke the
 # detector 7/14 without a blend and 6/26 with one — too few to act on. With
@@ -615,6 +628,27 @@ class _Slot:
         return grade is not None and grade["score"] <= 0
 
     @property
+    def critical_value(self) -> float:
+        """Retry value of a critical slot: the worse its take, the higher."""
+        similarity = self.best.get("identity_similarity")
+        grade = self.grade
+        if similarity is None or similarity < 0.1 or (grade is not None and grade["score"] < 0):
+            return NEGATIVE_RETRY_VALUE
+        if similarity < SEVERE_IDENTITY:
+            return SEVERE_RETRY_VALUE
+        return CRITICAL_RETRY_VALUE
+
+    @property
+    def worth_coming_back(self) -> bool:
+        """Critical, or identity under COME_BACK_IDENTITY. A take that broke
+        the detector is left alone: a retry would hardly ever displace it."""
+        if self.critical:
+            return True
+        if self.best is None or self.screen_replay or (self.grade or {}).get("breaks"):
+            return False
+        return self.best["identity_similarity"] < COME_BACK_IDENTITY
+
+    @property
     def satisfied(self) -> bool:
         return (
             self.best is not None and self.identity_ok
@@ -827,7 +861,7 @@ class _Slot:
         if self.grade_low and self.identity_ok:
             # The owner's grader scored the best take under the floor.
             value = GRADE_FIX_RETRY_VALUE if grade_check.hints(self.grade) else GRADE_RETRY_VALUE
-            return max(value, CRITICAL_RETRY_VALUE) if self.critical else value
+            return max(value, self.critical_value) if self.critical else value
         if self.identity_ok and (
             self.bg_miss is not None
             or any(component == "accessory" for component, _ in self.edit_misses)
@@ -846,7 +880,7 @@ class _Slot:
             value *= SCREEN_REPLAY_RETRY_WEIGHT
         if self.critical:
             # A known lost point goes ahead of any chase for a better grade.
-            value = max(value, CRITICAL_RETRY_VALUE)
+            value = max(value, self.critical_value)
         return value
 
     def next_settings(self) -> Tuple[float, Dict[str, str]]:
@@ -1529,7 +1563,7 @@ def generate_variations(
             break
         cutoff, stop_reason = next_cutoff()
         if time.time() + cycle_estimate() > cutoff:
-            critical = [s for _, s in candidates if s.critical]
+            critical = [s for _, s in candidates if s.worth_coming_back]
             own_cutoff = min([budget_end] + ([deadline] if deadline is not None else []))
             if (
                 COME_BACK and critical and yield_fn is not None
@@ -1537,7 +1571,7 @@ def generate_variations(
                 and time.time() + COME_BACK_MIN_SECONDS + cycle_estimate() <= own_cutoff
             ):
                 bt.logging.warning(
-                    f"{len(critical)} slot(s) hold a known lost point ("
+                    f"{len(critical)} slot(s) worth a retry ("
                     + ", ".join(f"{s.best['variation_type']}: {s.reason(target)}" for s in critical)
                     + ") — handing the GPU to the queued request and coming back "
                     f"for a retry (up to {max(0.0, own_cutoff - time.time()):.0f}s left)."
@@ -1561,7 +1595,9 @@ def generate_variations(
                     f"{stop_reason} — keeping the best attempt."
                 )
             break
-        _, slot = max(candidates, key=lambda c: (c[0], -c[1].index))
+        # Equal value: the slot with fewer attempts first, so one stubborn
+        # slot does not use up the time of the others.
+        _, slot = max(candidates, key=lambda c: (c[0], -c[1].generated, -c[1].index))
         if yield_fn is not None:
             # More urgent queued work goes first — every first pass, then
             # identity rescues, then edit retries by deadline: hand the GPU
