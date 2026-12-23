@@ -4,6 +4,8 @@
 # Encrypts image data with drand timelock so it can only be
 # decrypted after the target drand round is released.
 
+import time
+
 import bittensor as bt
 from typing import Optional
 
@@ -12,7 +14,6 @@ from typing import Optional
 # need the separate `timelock` Python package. Available on bittensor>=9.
 try:
     from bittensor import timelock as _bt_timelock
-    from bittensor_drand import get_latest_round as _get_latest_round
     TLOCK_AVAILABLE = True
 except ImportError:
     TLOCK_AVAILABLE = False
@@ -22,6 +23,18 @@ except ImportError:
 # Drand Quicknet public key for encryption
 # See: https://docs.drand.love/docs/cryptography/quicknet
 DRAND_QUICKNET_PK = "83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a"
+
+# Quicknet releases round 1 at its genesis time and one round every period, so
+# the current round follows from the clock. Asking the drand API for it cost
+# every file about 11 s on 2026-12-23, while api.drand.sh was failing.
+QUICKNET_GENESIS_TIME = 1692803367
+QUICKNET_PERIOD = 3
+
+
+def current_round(now: Optional[float] = None) -> int:
+    """The latest quicknet round released at ``now`` (default: this moment)."""
+    now = time.time() if now is None else now
+    return int((now - QUICKNET_GENESIS_TIME) // QUICKNET_PERIOD) + 1
 
 
 def encrypt_for_drand(data: bytes, target_round: int) -> bytes:
@@ -51,7 +64,7 @@ def encrypt_for_drand(data: bytes, target_round: int) -> bytes:
     # bittensor.timelock takes a relative `n_blocks`; convert from the
     # absolute target_round supplied by the validator. block_time=3.0
     # (drand QuickNet period) makes 1 block == 1 drand round.
-    n_blocks = max(1, int(target_round) - int(_get_latest_round()))
+    n_blocks = max(1, int(target_round) - current_round())
     ciphertext, _reveal_round = _bt_timelock.encrypt(
         data, n_blocks=n_blocks, block_time=3.0
     )

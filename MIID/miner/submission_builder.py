@@ -45,6 +45,19 @@ from MIID.utils.submission_integrity import verify_commitment, verify_plaintext
 DEFAULT_MIN_SIMILARITY = IDENTITY_TARGET
 
 
+def _graded_negative(var: Dict[str, Any]) -> bool:
+    """Did the owner's grader score this exact image below 0?
+
+    The validator counts a missing slot as 0 and a negative grade as less, so
+    such an image is better left out. An ungraded image, or one graded 0 or
+    more, always ships. MIID_SKIP_NEGATIVE=0 ships negatives too.
+    """
+    if os.environ.get("MIID_SKIP_NEGATIVE", "1").strip().lower() in ("0", "false", "no"):
+        return False
+    score = (var.get("grade") or {}).get("score")
+    return isinstance(score, (int, float)) and score < 0
+
+
 def _drop_below_similarity() -> bool:
     """Whether a variation under the identity target is dropped, not submitted."""
     return os.environ.get("MIID_DROP_BELOW_SIMILARITY", "0").strip().lower() in (
@@ -332,6 +345,20 @@ def upload_image_variations(
                     bt.logging.debug(f"Phase 4: Wrote {local_copy}")
 
                 similarity = var.get("identity_similarity")
+                if _graded_negative(var):
+                    bt.logging.warning(
+                        f"Phase 4: Not submitting {variation_type} — graded "
+                        f"{var['grade']['score']:+g} after {var.get('attempts', 1)} "
+                        f"attempt(s); a missing slot counts as 0"
+                    )
+                    _record(report, variation_type, "dropped", model=model_key,
+                            identity_similarity=similarity,
+                            attempts=var.get("attempts"),
+                            winning_attempt=var.get("winning_attempt"),
+                            grade=var.get("grade"),
+                            grades=var.get("grades"),
+                            reason="graded below 0")
+                    continue
                 meets_identity = validate_face_variation(
                     var, base_image, min_similarity=min_similarity
                 )
