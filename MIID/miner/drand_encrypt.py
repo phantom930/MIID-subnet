@@ -14,6 +14,7 @@ from typing import Optional
 # need the separate `timelock` Python package. Available on bittensor>=9.
 try:
     from bittensor import timelock as _bt_timelock
+    from bittensor_drand import encrypt_at_round as _encrypt_at_round
     TLOCK_AVAILABLE = True
 except ImportError:
     TLOCK_AVAILABLE = False
@@ -61,12 +62,10 @@ def encrypt_for_drand(data: bytes, target_round: int) -> bytes:
             "Upgrade bittensor to >=9 (which ships bittensor_drand)."
         )
 
-    # bittensor.timelock takes a relative `n_blocks`; convert from the
-    # absolute target_round supplied by the validator. block_time=3.0
-    # (drand QuickNet period) makes 1 block == 1 drand round.
-    n_blocks = max(1, int(target_round) - current_round())
-    ciphertext, _reveal_round = _bt_timelock.encrypt(
-        data, n_blocks=n_blocks, block_time=3.0
+    # Exactly the validator's round, unless it has already passed: a relative
+    # n_blocks landed one round early in about two files of three.
+    ciphertext, _reveal_round = _encrypt_at_round(
+        data, max(int(target_round), current_round() + 1)
     )
 
     bt.logging.debug(

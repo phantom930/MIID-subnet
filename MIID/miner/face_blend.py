@@ -81,8 +81,8 @@ MAX_ALPHA = float(os.environ.get("MIID_FACE_BLEND_MAX", "0.8"))
 # only the face changes, so this catches the real cases (0.96 → 0.11), not
 # the noise.
 SCENE_DROP_MAX = 0.25
-# Slot types the blend applies to, and how. Background slots keep the whole
-# visible face skin. A lighting slot keeps it too, but the colour match is
+# Slot types the blend applies to, and how. Background slots always
+# blend the features, and the skin around them where it matches the base. A lighting slot keeps it too, but the colour match is
 # local (a Gaussian window of LOCAL_MATCH_SIGMA eye distances), so the
 # take's lighting direction, cast and contrast stay on the restored face. An
 # expression slot restores only the upper face — brows, eyes, nose — and
@@ -93,8 +93,12 @@ SCENE_DROP_MAX = 0.25
 # slots go through the face mesh instead ("mesh", face_mesh.py and
 # _apply_mesh below).
 BLEND_MODES: Dict[str, Tuple[str, str]] = {
-    "background_in": ("skin", "global"),
-    "background_out": ("skin", "global"),
+    # skin_features, not skin: where the take's jaw is narrower than the
+    # seed's, the whole inner-face mask let the seed's pale backdrop through
+    # as smears beside the jaw (2026-12-24). Identity on 16 archived takes:
+    # 0.75 raw, 0.80 this way, 0.83 with the smears; no official grade moved.
+    "background_in": ("skin_features", "global"),
+    "background_out": ("skin_features", "global"),
     "lighting_edit": ("skin", "local"),
     "expression_edit": ("upper", "global"),
     # The combo slots, and a lone pose slot: the base face is warped onto

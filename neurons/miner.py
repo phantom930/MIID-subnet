@@ -113,7 +113,7 @@ from MIID.miner.request_archive import (
 )
 
 # One GPU shared by every validator's request: earliest deadline first.
-from MIID.miner.gpu_scheduler import SCHEDULER, Turn, queue_cutoff
+from MIID.miner.gpu_scheduler import SCHEDULER, Turn, queue_cutoff, voice_cutoff
 from MIID.miner.response_budget import BUDGETS as RESPONSE_BUDGETS, budget_for
 from MIID.miner import gpu_health
 
@@ -1194,9 +1194,15 @@ class Miner(BaseMinerNeuron):
                 )
                 entry["outcome"] = "skipped_deadline"
                 continue
-            clip_deadline = (
-                None if deadline is None else now + (deadline - now) / (len(variations) - index)
-            )
+            clips_left = len(variations) - index
+            clip_deadline = None if deadline is None else now + (deadline - now) / clips_left
+
+            def wrap_up(started: float = now, clips_left: int = clips_left) -> Optional[float]:
+                # The time left before the queue needs the GPU is shared
+                # between the clips the same way as the time to our deadline.
+                cutoff = voice_cutoff(SCHEDULER.waiting())
+                return None if cutoff is None else started + (cutoff - started) / clips_left
+
             try:
                 generated_wav = generate_voice_clone(
                     base_wav_bytes=base_wav,
@@ -1207,6 +1213,7 @@ class Miner(BaseMinerNeuron):
                     noise=noise,
                     variation_detail=getattr(variation, "detail", "") or "",
                     deadline=clip_deadline,
+                    wrap_up=wrap_up,
                 )
             except Exception as e:
                 bt.logging.error(f"Voice: {variation_type} clone failed: {e}")

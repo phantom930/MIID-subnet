@@ -187,5 +187,21 @@ def queue_cutoff(
     return cutoff
 
 
+def voice_cutoff(
+    waiting: List[Tuple[float, float]], now: Optional[float] = None,
+) -> Optional[float]:
+    """When voice retakes should end for the queue's sake; None when nobody waits.
+
+    Like queue_cutoff, except that a request too late for its full workload
+    but not yet past its deadline counts as needing the GPU now: it can still
+    send some of its images, and retakes are the least of what it waits for.
+    """
+    now = time.time() if now is None else now
+    alive = [(d, w) for d, w in waiting if d > now]
+    if any(d - w <= now for d, w in alive):
+        return now
+    return queue_cutoff(alive, now)
+
+
 # The miner process has one GPU and one scheduler.
 SCHEDULER = GpuScheduler()

@@ -60,7 +60,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import bittensor as bt
 
@@ -599,6 +599,7 @@ def _rank(sim: float, words: Optional[Dict[str, Any]]) -> Tuple:
 def _clone(
     base_wav: bytes, words: List[str], text: str, language: str,
     style: str = "neutral", level: str = "none", deadline: Optional[float] = None,
+    wrap_up: Optional[Callable[[], Optional[float]]] = None,
 ) -> Tuple[float, bytes, int, Optional[Dict[str, Any]], Dict[str, Any]]:
     """Best-of-N clone of ``base_wav`` saying ``words`` in ``style`` over
     ``level`` background noise: (similarity, wav bytes, takes, word check of
@@ -636,6 +637,22 @@ def _clone(
         if best is not None and deadline is not None and time.time() + take_seconds > deadline:
             bt.logging.info(f"Voice: no time for take {attempt + 1}; keeping the best of {made}")
             break
+        # Another request is waiting for the GPU: a take that already passes
+        # is good enough, and an imperfect one is kept once more takes would
+        # cost that request its turn (2026-12-24 13:11: five clips retaken for
+        # 596 s left a 600 s request 16 s, and it went out empty).
+        hand_over = wrap_up() if best is not None and wrap_up is not None else None
+        if hand_over is not None:
+            if best[0] >= VOICE_FLOOR and (best[2] is None or best[2]["ok"]):
+                bt.logging.info(
+                    f"Voice: another request is waiting; take {made} is good enough"
+                )
+                break
+            if time.time() + take_seconds > hand_over:
+                bt.logging.info(
+                    f"Voice: another request needs the GPU; keeping the best of {made}"
+                )
+                break
         started = time.time()
         made = attempt + 1
         torch.manual_seed(int(time.time() * 1000) % 2**31 + attempt)
@@ -694,6 +711,7 @@ def generate_voice_clone(
     noise: str = "",
     variation_detail: str = "",
     deadline: Optional[float] = None,
+    wrap_up: Optional[Callable[[], Optional[float]]] = None,
 ) -> Optional[bytes]:
     """Generate a voice-cloned WAV speaking the target prompt.
 
@@ -715,6 +733,10 @@ def generate_voice_clone(
             set through VOICE_STYLES and _render instead.
         deadline: Wall-clock time the last take must end by; no new take is
             started that would run past it (the first always runs).
+        wrap_up: Asked before each retake: None while no other request waits
+            for the GPU, else the wall-clock time this clip should end by for
+            their sake. While one waits, a take at VOICE_FLOOR with every
+            word heard ends the retakes.
 
     Returns:
         Generated WAV bytes (16-bit PCM, 24 kHz), or None if generation failed.
@@ -750,12 +772,12 @@ def generate_voice_clone(
         with _MODELS.lock, _preserve_root_logging():
             try:
                 sim, wav_bytes, takes, heard, applied = _clone(
-                    base_wav_bytes, words, prompt, lang, style, level, deadline,
+                    base_wav_bytes, words, prompt, lang, style, level, deadline, wrap_up,
                 )
             except torch.cuda.OutOfMemoryError:
                 _MODELS.fall_back_to_cpu()
                 sim, wav_bytes, takes, heard, applied = _clone(
-                    base_wav_bytes, words, prompt, lang, style, level, deadline,
+                    base_wav_bytes, words, prompt, lang, style, level, deadline, wrap_up,
                 )
     except Exception as e:
         bt.logging.warning(f"Voice: {style} clone failed ({type(e).__name__}: {e})")
