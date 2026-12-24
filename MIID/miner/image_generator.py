@@ -396,6 +396,10 @@ def _screen_take(
             blend = face_blend.apply(
                 base_image, base_embedding, base_geometry, stand_in,
                 edit_context=edit_context, levels={}, accessory=None, scene=None,
+                # The whole inner face, not the backgrounds' gentler mask:
+                # that one cost 0.04 identity here (0.815 -> 0.771 on
+                # 2026-12-24).
+                mask="skin",
             )
             content = stand_in["image"]
         except Exception as e:  # noqa: BLE001
@@ -970,6 +974,7 @@ def generate_variations(
     identity_goal: Optional[float] = None,
     polish_attempts: Optional[int] = None,
     yield_fn: Optional[Callable[[float, int], Optional[float]]] = None,
+    step_aside_fn: Optional[Callable[[int, Callable[[], None]], float]] = None,
 ) -> List[Dict]:
     """Generate image variations from a base image (see generate_variations.py).
 
@@ -1027,6 +1032,10 @@ def generate_variations(
             returning the seconds waited — or None when that latest time
             passed first, in which case the GPU is gone and no further
             attempt is made.
+        step_aside_fn: Called before each first attempt with the number of
+            first attempts still to run and a function that finishes the
+            checks in flight. It may lend the GPU to a request whose voice
+            clips are due sooner, and returns the seconds that took.
         identity_goal: AdaFace similarity above which a satisfied slot is left
             alone. Defaults to IDENTITY_GOAL.
         polish_attempts: Full-strength re-rolls allowed per satisfied slot.
@@ -1460,7 +1469,9 @@ def generate_variations(
         )
     else:
         order = sorted(slots, key=lambda s: (not s.screen_replay, s.index))
-    for slot in order:
+    for position, slot in enumerate(order):
+        if step_aside_fn is not None:
+            step_aside_fn(len(order) - position, settle_all)
         if deadline is not None and time.time() + cycle_estimate() > deadline:
             skipped.append(slot)
             continue

@@ -82,7 +82,8 @@ MAX_ALPHA = float(os.environ.get("MIID_FACE_BLEND_MAX", "0.8"))
 # the noise.
 SCENE_DROP_MAX = 0.25
 # Slot types the blend applies to, and how. Background slots always
-# blend the features, and the skin around them where it matches the base. A lighting slot keeps it too, but the colour match is
+# blend the features, and the skin around them where it matches the base. A
+# lighting slot keeps the whole visible face skin, but the colour match is
 # local (a Gaussian window of LOCAL_MATCH_SIGMA eye distances), so the
 # take's lighting direction, cast and contrast stay on the restored face. An
 # expression slot restores only the upper face — brows, eyes, nose — and
@@ -681,12 +682,14 @@ def apply(
     scene: Optional[str],
     goal: Optional[float] = None,
     take_geometry: Optional[Tuple] = None,
+    mask: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Blend the base face into ``result["image"]`` if that raises identity
     without weakening the measured edits; on success ``result`` is updated
     in place (image, identity_similarity, environment, edit). Returns a
     JSON-safe account of what happened either way. ``take_geometry`` is the
-    take's (box, landmarks) when the caller already detected it."""
+    take's (box, landmarks) when the caller already detected it; ``mask``
+    replaces the slot type's mask from BLEND_MODES."""
     from MIID.miner.background_check import background_miss, environment_probs
     from MIID.miner.edit_check import measure as measure_edit, misses as edit_misses, preserved as edit_preserved
 
@@ -695,6 +698,7 @@ def apply(
     raw_identity = result.get("identity_similarity")
     vtype = result.get("variation_type")
     mask_mode, match_mode = BLEND_MODES.get(vtype, ("skin", "global"))
+    mask_mode = mask or mask_mode
     info: Dict[str, Any] = {
         "applied": False, "reason": None, "raw_identity": raw_identity,
         "identity": None, "alpha": None, "seconds": 0.0, "mask": mask_mode, "match": match_mode,

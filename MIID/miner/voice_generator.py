@@ -56,11 +56,13 @@ import hashlib
 import io
 import logging
 import os
+import statistics
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from collections import deque
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
 
 import bittensor as bt
 
@@ -596,6 +598,16 @@ def _rank(sim: float, words: Optional[Dict[str, Any]]) -> Tuple:
     return (sim >= VOICE_FLOOR, words is None or words["ok"], -errors, sim)
 
 
+# Seconds per take, newest last. A take is ~11 s on an RTX 5060 Ti but 20-27 s
+# in the machine's slow spells (2026-12-24).
+_recent_takes: Deque[float] = deque(maxlen=5)
+
+
+def take_estimate() -> Optional[float]:
+    """Median seconds of the last few takes, or None before the first one."""
+    return float(statistics.median(_recent_takes)) if _recent_takes else None
+
+
 def _clone(
     base_wav: bytes, words: List[str], text: str, language: str,
     style: str = "neutral", level: str = "none", deadline: Optional[float] = None,
@@ -678,6 +690,7 @@ def _clone(
         if best is None or _rank(sim, heard) > _rank(best[0], best[2]):
             best = (sim, wav, heard, applied)
         take_seconds = max(take_seconds, time.time() - started)
+        _recent_takes.append(time.time() - started)
         if sim >= VOICE_IDENTITY_TARGET and (heard is None or heard["ok"]):
             break
 

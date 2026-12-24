@@ -46,6 +46,7 @@ class Turn:
         self.workload = workload
         self.waited = 0.0
         self.held = False
+        self.voice = False  # queued for its voice clips: its images are done
 
     def release(self) -> None:
         """Hand the GPU back (idempotent); the request keeps running on the CPU."""
@@ -76,8 +77,9 @@ class GpuScheduler:
         self._cond = threading.Condition()
         self._busy = False
         self._seq = itertools.count()
-        # (phase, deadline, seq, workload_seconds) for every request still waiting.
-        self._waiting: List[Tuple[int, float, int, float]] = []
+        # (phase, deadline, seq, workload_seconds, voice) for every request
+        # still waiting; seq is unique, so the order never reaches the rest.
+        self._waiting: List[Tuple[int, float, int, float, bool]] = []
 
     def _take(self, turn: Turn, phase: int, until: Optional[float] = None) -> Optional[float]:
         """Wait for the GPU; seconds waited, or None when ``until`` passed first.
@@ -85,7 +87,7 @@ class GpuScheduler:
         The waiter with the smallest (phase, deadline, seq) key takes the GPU
         as soon as it is free.
         """
-        entry = (phase, turn.deadline, next(self._seq), turn.workload)
+        entry = (phase, turn.deadline, next(self._seq), turn.workload, turn.voice)
         started = time.time()
         with self._cond:
             heapq.heappush(self._waiting, entry)
@@ -142,7 +144,7 @@ class GpuScheduler:
     def waiting(self) -> List[Tuple[float, float]]:
         """(deadline, workload_seconds) of queued requests, earliest first."""
         with self._cond:
-            return sorted((d, w) for _, d, _, w in self._waiting)
+            return sorted((d, w) for _, d, _, w, _ in self._waiting)
 
     def waiting_ahead(self, phase: int, deadline: float) -> bool:
         """True when a queued request would be served before work at
@@ -150,7 +152,14 @@ class GpuScheduler:
         same phase with an earlier deadline."""
         key = (phase, deadline)
         with self._cond:
-            return any((p, d) < key for p, d, _, _ in self._waiting)
+            return any((p, d) < key for p, d, *_ in self._waiting)
+
+    def first_in_line(self, deadline: float) -> List[Tuple[float, float, bool]]:
+        """(deadline, workload_seconds, voice) of the phase-0 waiters due
+        before ``deadline``: who would run first if a first pass for that
+        deadline queued again now."""
+        with self._cond:
+            return sorted((d, w, v) for p, d, _, w, v in self._waiting if p == 0 and d < deadline)
 
     def idle(self) -> bool:
         """True when no request holds the GPU or is queued for it."""

@@ -198,6 +198,7 @@ def generate_image_variations(
     deadline: Optional[float] = None,
     retry_cutoff_fn: Optional[Callable[[], Optional[float]]] = None,
     yield_fn: Optional[Callable[[float, int], Optional[float]]] = None,
+    step_aside_fn: Optional[Callable[[int, Callable[[], None]], float]] = None,
 ) -> Optional[Dict[str, Any]]:
     """The GPU half of build_image_submissions: decode, generate, measure.
 
@@ -205,8 +206,8 @@ def generate_image_variations(
     generated (``report`` and ``meta`` then say why). This is the only part of
     a request that needs the GPU; the live miner hands the GPU to the next
     queued request before encrypting and uploading. Arguments as for
-    build_image_submissions; ``yield_fn`` is passed through to
-    generate_variations.
+    build_image_submissions; ``yield_fn`` and ``step_aside_fn`` are
+    passed through to generate_variations.
     """
     if meta is not None:
         meta.update({
@@ -246,6 +247,7 @@ def generate_image_variations(
             deadline=deadline,
             retry_cutoff_fn=retry_cutoff_fn,
             yield_fn=yield_fn,
+            step_aside_fn=step_aside_fn,
         )
         generation_seconds = time.monotonic() - generation_started
 

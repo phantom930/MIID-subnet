@@ -86,7 +86,7 @@ import bittensor as bt
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from bittensor.core.errors import NotVerifiedException
 
@@ -222,6 +222,10 @@ UPLOAD_SECONDS_PER_SLOT = 4.0
 # of the voice work that needs the GPU: one take with its word check was
 # 7.4–9.2 s on 2026-11-25. Retakes run only in the time left over.
 VOICE_GPU_SECONDS_PER_CLIP = 9.0
+# What a request queued for its voice clips tells the others it needs per
+# clip, unless recent takes ran slower: five clips of one take each took
+# 57-67 s with the models' move to the GPU (2026-12-24).
+VOICE_QUEUED_SECONDS_PER_CLIP = 15.0
 # Held back from image generation per clip. 12 s fits about one take on an
 # RTX 5060 Ti (~12 s a take with its word check), so a clip with a misheard
 # word never got a retake while the images used the rest of the budget
@@ -693,6 +697,45 @@ class Miner(BaseMinerNeuron):
             )
             return turn.yield_turn(phase=phase, until=latest_restart)
 
+        def step_aside(slots_left: int, settle: Callable[[], None]) -> float:
+            # Between two first attempts: a queued request whose images are
+            # done and whose voice clips are due before ours goes first when
+            # one more of our images would cost it clips, as long as our own
+            # first pass still fits afterwards (2026-12-24 19:38: voice waited
+            # 135 s behind a first pass with minutes to spare, and lost two
+            # clips).
+            if turn is None:
+                return 0.0
+            ahead = SCHEDULER.first_in_line(deadline)
+            now, cycle = time.time(), cycle_estimate()
+            if not any(voice and due - need <= now + cycle for due, need, voice in ahead):
+                return 0.0
+            if now + sum(need for _, need, _ in ahead) + slots_left * cycle > image_deadline:
+                return 0.0
+            settle()
+            # What is left of ours, so that their retakes stop in time for it.
+            turn.workload = slots_left * cycle + reserve
+            bt.logging.info(
+                "Another request's voice clips are due sooner — lending it the GPU "
+                f"with {slots_left} first attempt(s) to go."
+            )
+            waited = turn.yield_turn(phase=0) or 0.0
+            bt.logging.info(f"Back on the GPU after {waited:.0f}s; continuing the first pass.")
+            return waited
+
+        def queue_for_voice(until: float, upload_reserve: float) -> bool:
+            # Queue with what the clips and the upload really need, so that
+            # whoever holds the GPU stops its optional work in time.
+            per_clip = max(VOICE_QUEUED_SECONDS_PER_CLIP, _voice_generator.take_estimate() or 0.0)
+            turn.voice = True
+            turn.workload = (
+                self._voice_clip_count(synapse) * per_clip + VOICE_UPLOAD_SECONDS + upload_reserve
+            )
+            waited = turn.reacquire(phase=0, until=until)
+            if waited is not None and waited >= 1.0:
+                bt.logging.info(f"Voice: waited {waited:.0f}s for the GPU.")
+            return waited is not None
+
         synapse.s3_submissions = []
         synapse.voice_s3_submissions = []
 
@@ -758,6 +801,7 @@ class Miner(BaseMinerNeuron):
                         deadline=image_deadline,
                         retry_cutoff_fn=retry_cutoff,
                         yield_fn=yield_gpu,
+                        step_aside_fn=step_aside,
                     )
                 except Exception as e:
                     bt.logging.error(f"Phase 4: Failed to generate variations: {e}")
@@ -815,7 +859,7 @@ class Miner(BaseMinerNeuron):
                 voice_summary["outcome"] = "skipped_deadline"
             elif (
                 turn is not None and not turn.held
-                and turn.reacquire(phase=0, until=voice_latest_start) is None
+                and not queue_for_voice(voice_latest_start, upload_reserve)
             ):
                 # The retries handed the GPU over and the queue did not come
                 # back round in time.
